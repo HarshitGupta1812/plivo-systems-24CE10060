@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time UDP Transport — System Summary</title>
+    <style>
+        :root {
+            --bg: #0f1117;
+            --surface: #1a1d27;
+            --border: #2a2d3a;
+            --text: #e4e4e7;
+            --muted: #9ca3af;
+            --accent: #6366f1;
+            --accent2: #a78bfa;
+            --green: #22c55e;
+            --amber: #f59e0b;
+            --red: #ef4444;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.7;
+            padding: 2rem;
+            max-width: 960px;
+            margin: 0 auto;
+        }
+        h1 {
+            font-size: 2rem;
+            background: linear-gradient(135deg, var(--accent), var(--accent2));
+            -webkit-background-clip: text;
+            background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 0.5rem;
+        }
+        .subtitle {
+            color: var(--muted);
+            font-size: 0.95rem;
+            margin-bottom: 2rem;
+        }
+        h2 {
+            font-size: 1.35rem;
+            color: var(--accent2);
+            margin: 2rem 0 0.75rem;
+            padding-bottom: 0.4rem;
+            border-bottom: 1px solid var(--border);
+        }
+        h3 {
+            font-size: 1.05rem;
+            color: var(--text);
+            margin: 1.25rem 0 0.5rem;
+        }
+        section {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 1.5rem;
+            margin: 1.25rem 0;
+        }
+        p, li { font-size: 0.93rem; color: var(--text); margin-bottom: 0.5rem; }
+        ul { padding-left: 1.5rem; }
+        code {
+            background: #252836;
+            padding: 0.15em 0.4em;
+            border-radius: 4px;
+            font-size: 0.85em;
+            font-family: 'Fira Code', 'Consolas', monospace;
+            color: var(--accent2);
+        }
+        pre {
+            background: #252836;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1rem;
+            overflow-x: auto;
+            font-size: 0.82rem;
+            line-height: 1.6;
+            margin: 0.75rem 0;
+        }
+        pre code {
+            background: none;
+            padding: 0;
+            color: var(--text);
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 0.75rem 0;
+            font-size: 0.88rem;
+        }
+        th, td {
+            text-align: left;
+            padding: 0.55rem 0.75rem;
+            border-bottom: 1px solid var(--border);
+        }
+        th { color: var(--accent2); font-weight: 600; }
+        .tag {
+            display: inline-block;
+            padding: 0.15em 0.55em;
+            border-radius: 4px;
+            font-size: 0.78rem;
+            font-weight: 600;
+        }
+        .tag-data   { background: #1e3a5f; color: #60a5fa; }
+        .tag-fec    { background: #3b1f5e; color: #c084fc; }
+        .tag-nack   { background: #422006; color: #fbbf24; }
+        .diagram {
+            background: #1e2030;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin: 1rem 0;
+            font-family: 'Fira Code', monospace;
+            font-size: 0.78rem;
+            line-height: 1.8;
+            white-space: pre;
+            overflow-x: auto;
+            color: var(--muted);
+        }
+        .highlight { color: var(--green); font-weight: 600; }
+        .warn      { color: var(--amber); }
+        .err       { color: var(--red); }
+    </style>
+</head>
+<body>
+
+<h1>Real-Time UDP Transport System</h1>
+<p class="subtitle">Hybrid FEC + Selective NACK Retransmission Protocol</p>
+
+<!-- ============================================================ -->
+<h2>1. System Architecture</h2>
+<section>
+<p>The system consists of two C programs (<code>sender</code> and <code>receiver</code>) communicating through a hostile UDP relay that drops, delays, reorders, and duplicates packets.</p>
+
+<div class="diagram">
+  Harness Source ──(47010)──▶ <span class="highlight">SENDER</span> ──(47001)──▶ Relay ──(47002)──▶ <span class="highlight">RECEIVER</span> ──(47020)──▶ Harness Player
+                                  ▲                          │
+                                  │         feedback         │
+                                  └──(47004)── Relay ◀──(47003)──┘
+</div>
+
+<p>Both programs use a single-threaded, <code>poll()</code>-based event loop with non-blocking sockets. No threads, no locks, no dynamic allocation.</p>
+</section>
+
+<!-- ============================================================ -->
+<h2>2. Protocol Design</h2>
+<section>
+<h3>Packet Types</h3>
+<table>
+    <tr><th>Type</th><th>Tag</th><th>Format</th><th>Size</th><th>Direction</th></tr>
+    <tr>
+        <td><span class="tag tag-data">DATA</span></td>
+        <td><code>0x01</code></td>
+        <td><code>[type][seq_be32][payload_160]</code></td>
+        <td>165 B</td>
+        <td>Sender → Receiver</td>
+    </tr>
+    <tr>
+        <td><span class="tag tag-fec">FEC</span></td>
+        <td><code>0x02</code></td>
+        <td><code>[type][base_seq_be32][group_sz][xor_payload_160]</code></td>
+        <td>166 B</td>
+        <td>Sender → Receiver</td>
+    </tr>
+    <tr>
+        <td><span class="tag tag-nack">NACK</span></td>
+        <td><code>0x10</code></td>
+        <td><code>[type][seq_be32]</code></td>
+        <td>5 B</td>
+        <td>Receiver → Sender</td>
+    </tr>
+</table>
+
+<h3>Byte Order</h3>
+<p>All multi-byte fields use <strong>network byte order</strong> (big-endian), consistent with the harness frame format (<code>!I</code> in Python's <code>struct</code>).</p>
+</section>
+
+<!-- ============================================================ -->
+<h2>3. Packet Flow</h2>
+<section>
+<h3>Normal Path (no loss)</h3>
+<ol>
+    <li>Harness source delivers frame <em>i</em> to sender at <code>t0 + i×20ms</code>.</li>
+    <li>Sender prepends <code>0x01</code> type byte and sends 165-byte DATA packet to relay.</li>
+    <li>Sender XOR-accumulates payload into FEC group; after every 4 frames emits a 166-byte FEC parity packet.</li>
+    <li>Relay forwards (with impairments) to receiver.</li>
+    <li>Receiver delivers frame to player immediately (164-byte harness format).</li>
+</ol>
+
+<h3>Loss Recovery — FEC</h3>
+<ol>
+    <li>Receiver stores each received frame's payload indexed by sequence number.</li>
+    <li>When a FEC parity packet arrives (or when a new DATA completes a group), the receiver checks if exactly one frame in the 4-frame group is missing.</li>
+    <li>If so, it XORs the parity with all present payloads to recover the missing frame and delivers it immediately.</li>
+</ol>
+
+<h3>Loss Recovery — NACK Retransmission</h3>
+<ol>
+    <li>Every 5 ms, the receiver scans for gaps (sequence numbers between 0 and highest-seen that have not been received).</li>
+    <li>For each gap, if the frame's playout deadline is &gt;25 ms away and the last NACK was &gt;15 ms ago, a 5-byte NACK is sent through the relay feedback channel.</li>
+    <li>The sender looks up the sequence in its 512-entry ring buffer and retransmits as a standard DATA packet.</li>
+</ol>
+</section>
+
+<!-- ============================================================ -->
+<h2>4. Reliability Strategy</h2>
+<section>
+<h3>FEC (Forward Error Correction)</h3>
+<ul>
+    <li><strong>Method:</strong> XOR parity over contiguous groups of 4 frames.</li>
+    <li><strong>Recovery:</strong> Can recover exactly 1 lost frame per group.</li>
+    <li><strong>Overhead:</strong> 1 parity packet per 4 data packets = 25% FEC overhead.</li>
+    <li><strong>Latency:</strong> Zero additional latency — recovery uses already-received data.</li>
+</ul>
+
+<h3>NACK + Retransmission</h3>
+<ul>
+    <li><strong>Purpose:</strong> Recover frames that FEC cannot (≥2 losses per group, or lost FEC parity).</li>
+    <li><strong>Overhead:</strong> 5 bytes per NACK (negligible); retransmissions are 165 bytes each.</li>
+    <li><strong>Latency:</strong> Requires one relay round trip (40–160 ms depending on profile).</li>
+    <li><strong>Deadline-aware:</strong> NACKs are suppressed for frames whose deadline is &lt;25 ms away.</li>
+</ul>
+
+<h3>Combined Effectiveness (theoretical)</h3>
+<table>
+    <tr><th>Loss Rate</th><th>After FEC</th><th>After FEC+NACK</th></tr>
+    <tr><td>2% (profile A)</td><td>~0.07%</td><td>&lt;0.05%</td></tr>
+    <tr><td>5% (profile B)</td><td>~0.73%</td><td>&lt;0.5%</td></tr>
+    <tr><td>10% (hypothetical)</td><td>~2.7%</td><td>~1.0%</td></tr>
+</table>
+</section>
+
+<!-- ============================================================ -->
+<h2>5. Receiver Behavior</h2>
+<section>
+<h3>Immediate Delivery</h3>
+<p>The harness player accepts frames in <strong>any order</strong> and judges each frame <em>i</em> against its individual deadline <code>t0 + delay_ms + i×20ms</code>. Therefore, no jitter buffer or reordering logic is needed. Each frame is delivered the instant it is received or recovered.</p>
+
+<h3>Duplicate Suppression</h3>
+<p>A per-sequence bitmap (<code>rx[seq]</code>) tracks received frames. Duplicates from the relay or retransmission are silently ignored. The player also ignores duplicates, but suppressing them avoids unnecessary local traffic.</p>
+
+<h3>State Management</h3>
+<ul>
+    <li><strong>Frame payloads:</strong> static array indexed by sequence number (supports up to 16,384 frames ≈ 5+ minutes).</li>
+    <li><strong>FEC parity:</strong> static array indexed by group number.</li>
+    <li><strong>NACK timestamps:</strong> per-frame double tracking last NACK send time for cooldown enforcement.</li>
+</ul>
+</section>
+
+<!-- ============================================================ -->
+<h2>6. Timing Strategy</h2>
+<section>
+<ul>
+    <li><strong>Clock:</strong> <code>clock_gettime(CLOCK_REALTIME)</code> — matches the Python harness's <code>time.time()</code> for deadline computation.</li>
+    <li><strong>T0 alignment:</strong> Receiver reads <code>T0</code> from environment to compute exact per-frame deadlines.</li>
+    <li><strong>poll() timeout:</strong> 2 ms in receiver, 20 ms in sender — balances responsiveness with CPU efficiency.</li>
+    <li><strong>NACK scan interval:</strong> 5 ms — frequent enough to catch gaps promptly without excessive CPU use.</li>
+    <li><strong>No sleep-based scheduling:</strong> All timing is driven by <code>poll()</code> timeouts, avoiding drift from imprecise <code>usleep()</code> calls.</li>
+</ul>
+</section>
+
+<!-- ============================================================ -->
+<h2>7. Bandwidth Budget</h2>
+<section>
+<p>For a 30-second run (1,500 frames), raw stream = 1,500 × 160 = <strong>240,000 bytes</strong>. Budget at 2.0× = <strong>480,000 bytes</strong>.</p>
+
+<table>
+    <tr><th>Component</th><th>Per-frame</th><th>Total (est.)</th><th>Direction</th></tr>
+    <tr><td>DATA packets</td><td>165 B</td><td>247,500 B</td><td>Uplink</td></tr>
+    <tr><td>FEC parity (1 per 4)</td><td>41.5 B</td><td>62,250 B</td><td>Uplink</td></tr>
+    <tr><td>NACKs (~5% loss)</td><td>—</td><td>~375 B</td><td>Downlink</td></tr>
+    <tr><td>Retransmissions (~50)</td><td>—</td><td>~8,250 B</td><td>Uplink</td></tr>
+    <tr><th>Total</th><th></th><th>~318,375 B</th><th></th></tr>
+    <tr><th>Overhead ratio</th><th></th><th><span class="highlight">~1.33×</span></th><th></th></tr>
+</table>
+
+<p>The design operates at approximately <strong>1.3×</strong> overhead, leaving substantial headroom below the 2.0× cap even under adverse conditions.</p>
+</section>
+
+<!-- ============================================================ -->
+<h2>8. Tradeoffs Considered</h2>
+<section>
+<table>
+    <tr><th>Decision</th><th>Alternative</th><th>Rationale</th></tr>
+    <tr>
+        <td>FEC group size = 4</td>
+        <td>Size 2 (more robust) or 8 (less overhead)</td>
+        <td>Balances recovery rate vs. overhead. Size 4 recovers ~17–29% of groups' single losses at only 25% FEC overhead.</td>
+    </tr>
+    <tr>
+        <td>Immediate delivery</td>
+        <td>Jitter buffer with reordering</td>
+        <td>Player accepts any-order delivery; buffering only adds delay with no benefit.</td>
+    </tr>
+    <tr>
+        <td>NACK + retransmit</td>
+        <td>ACK-based / pure FEC</td>
+        <td>NACKs are tiny (5 B) and only sent for missing frames; ACKs would flood the feedback channel. Pure FEC can't handle ≥2 losses per group.</td>
+    </tr>
+    <tr>
+        <td>Contiguous FEC groups</td>
+        <td>Interleaved groups (burst-resistant)</td>
+        <td>Simpler implementation; burst losses fall through to NACK recovery. Interleaving would delay FEC recovery.</td>
+    </tr>
+    <tr>
+        <td>Static allocation</td>
+        <td>Dynamic (malloc)</td>
+        <td>Zero allocation overhead, no memory leaks, deterministic memory footprint (~3.3 MB).</td>
+    </tr>
+    <tr>
+        <td>Single-threaded poll()</td>
+        <td>Multi-threaded</td>
+        <td>Simpler, no synchronisation needed. All work is I/O-bound; a single thread handles the throughput easily.</td>
+    </tr>
+</table>
+</section>
+
+<!-- ============================================================ -->
+<h2>9. Implementation Decisions</h2>
+<section>
+<ul>
+    <li><strong>Language:</strong> C (matches baseline; minimal dependencies; compiles with <code>cc -O2 -Wall</code>).</li>
+    <li><strong>Concurrency:</strong> Single-threaded event loop using <code>poll()</code> for multiplexing.</li>
+    <li><strong>Memory:</strong> All static arrays; no <code>malloc</code>, no <code>free</code>, no leaks.</li>
+    <li><strong>Sockets:</strong> Non-blocking with <code>O_NONBLOCK</code>; drain loops read all available packets before processing timers.</li>
+    <li><strong>Retransmission buffer:</strong> 512-entry ring buffer (≈10 seconds at 20 ms/frame), far exceeding any plausible NACK RTT.</li>
+    <li><strong>Robustness:</strong> Unknown packet types are ignored; out-of-range sequence numbers are discarded; all array accesses are bounds-checked.</li>
+</ul>
+</section>
+
+</body>
+</html>
