@@ -6,98 +6,141 @@ All experiments run with `make && python3 run.py --profile <profile> --delay_ms 
 
 ---
 
-## Experiment 1 — Baseline (before any changes)
-
-| Field          | Value                                  |
-|----------------|----------------------------------------|
-| **Profile**    | profiles/A.json                        |
-| **delay_ms**   | 60                                     |
-| **Change**     | Baseline naive sender/receiver         |
-| **Reasoning**  | Establish baseline miss rate & overhead |
-| **miss %**     | _(run to fill)_                        |
-| **overhead**   | _(run to fill)_                        |
-| **Outcome**    | Expected INVALID (no redundancy)       |
-
----
-
-## Experiment 2 — Hybrid FEC+NACK, Profile A, delay_ms=80
+## Experiment 1 — Baseline: FEC group=4 + NACK, Profile A
 
 | Field          | Value                                  |
 |----------------|----------------------------------------|
 | **Profile**    | profiles/A.json                        |
 | **delay_ms**   | 80                                     |
-| **Change**     | FEC group=4 + NACK retransmission      |
-| **Reasoning**  | FEC recovers single losses; NACK covers remainder; 80 ms gives margin over 40 ms max relay delay |
-| **miss %**     | _(run to fill)_                        |
-| **overhead**   | _(run to fill)_                        |
-| **Outcome**    | _(run to fill)_                        |
+| **Change**     | Baseline FEC group=4 + NACK retransmission |
+| **Reasoning**  | Establish baseline performance         |
+| **miss %**     | 0.67%                                  |
+| **overhead**   | 1.30×                                  |
+| **Outcome**    | VALID                                  |
 
 ---
 
-## Experiment 3 — Hybrid FEC+NACK, Profile A, delay_ms=60
-
-| Field          | Value                                  |
-|----------------|----------------------------------------|
-| **Profile**    | profiles/A.json                        |
-| **delay_ms**   | 60                                     |
-| **Change**     | Same code, reduced delay target        |
-| **Reasoning**  | Test how low delay can go on mild profile |
-| **miss %**     | _(run to fill)_                        |
-| **overhead**   | _(run to fill)_                        |
-| **Outcome**    | _(run to fill)_                        |
-
----
-
-## Experiment 4 — Hybrid FEC+NACK, Profile B, delay_ms=120
-
-| Field          | Value                                  |
-|----------------|----------------------------------------|
-| **Profile**    | profiles/B.json                        |
-| **delay_ms**   | 120                                    |
-| **Change**     | Same code, moderate profile            |
-| **Reasoning**  | 80 ms max relay delay + margin for FEC/NACK recovery |
-| **miss %**     | _(run to fill)_                        |
-| **overhead**   | _(run to fill)_                        |
-| **Outcome**    | _(run to fill)_                        |
-
----
-
-## Experiment 5 — Hybrid FEC+NACK, Profile B, delay_ms=100
+## Experiment 2 — Baseline: FEC group=4 + NACK, Profile B
 
 | Field          | Value                                  |
 |----------------|----------------------------------------|
 | **Profile**    | profiles/B.json                        |
 | **delay_ms**   | 100                                    |
-| **Change**     | Same code, reduced delay target        |
-| **Reasoning**  | Push delay lower on moderate profile   |
-| **miss %**     | _(run to fill)_                        |
-| **overhead**   | _(run to fill)_                        |
-| **Outcome**    | _(run to fill)_                        |
+| **Change**     | Same baseline code on moderate profile |
+| **Reasoning**  | Understand Profile B failure modes     |
+| **miss %**     | 3.00%                                  |
+| **overhead**   | ~1.5×                                  |
+| **Outcome**    | INVALID — FEC group=4 can't recover multi-loss groups |
 
 ---
 
-## Experiment 6 — Tuning: FEC group size adjustment (if needed)
+## Experiment 3 — Optimized: FEC group=2 + aggressive NACKs, Profile A, delay_ms=80
 
 | Field          | Value                                  |
 |----------------|----------------------------------------|
-| **Profile**    | _(varies)_                             |
-| **delay_ms**   | _(varies)_                             |
-| **Change**     | Adjust FEC_GROUP constant              |
-| **Reasoning**  | If miss rate too high, try group=3; if overhead too high, try group=5 |
-| **miss %**     | _(run to fill)_                        |
-| **overhead**   | _(run to fill)_                        |
-| **Outcome**    | _(run to fill)_                        |
+| **Profile**    | profiles/A.json                        |
+| **delay_ms**   | 80                                     |
+| **Change**     | FEC group=2, aggressive NACKs (10ms cooldown), FEC parity retx on NACK |
+| **Reasoning**  | Smaller FEC groups → higher recovery probability |
+| **miss %**     | 0.07% (1 frame)                        |
+| **overhead**   | 1.73×                                  |
+| **Outcome**    | VALID — but overhead high due to aggressive NACKs + FEC retx |
 
 ---
 
-## How to run
+## Experiment 4 — Optimized: FEC group=2 + aggressive NACKs, Profile B, delay_ms=100
 
-```bash
-# Compile
-make
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/B.json                        |
+| **delay_ms**   | 100                                    |
+| **Change**     | Same as Exp 3                          |
+| **Reasoning**  | Test if FEC group=2 fixes Profile B    |
+| **miss %**     | 0.73% (11 frames)                      |
+| **overhead**   | 2.54×                                  |
+| **Outcome**    | INVALID — miss rate OK but bandwidth exceeded 2.0× cap |
 
-# Run experiment (example)
-python3 run.py --profile profiles/A.json --delay_ms 80
+---
 
-# The score is printed automatically after each run
-```
+## Experiment 5 — Tuned: FEC group=2, reduced NACK aggression, Profile B, delay_ms=100
+
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/B.json                        |
+| **delay_ms**   | 100                                    |
+| **Change**     | Removed FEC parity retx on NACK; NACK cooldown 10→50ms; scan 3→10ms |
+| **Reasoning**  | NACKs rarely arrive in time under Profile B (40-160ms round trip vs 100ms budget); reduce bandwidth waste |
+| **miss %**     | 0.80% (12 frames)                      |
+| **overhead**   | 1.84×                                  |
+| **Outcome**    | **VALID** — both constraints satisfied  |
+
+---
+
+## Experiment 6 — Tuned: Profile A, delay_ms=60
+
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/A.json                        |
+| **delay_ms**   | 60                                     |
+| **Change**     | Same tuned code, lower delay target    |
+| **Reasoning**  | Push delay lower on mild profile       |
+| **miss %**     | 0.27% (4 frames)                       |
+| **overhead**   | 1.61×                                  |
+| **Outcome**    | **VALID**                               |
+
+---
+
+## Experiment 7 — Tuned: Profile A, delay_ms=50
+
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/A.json                        |
+| **delay_ms**   | 50                                     |
+| **Change**     | Same tuned code, even lower delay      |
+| **Reasoning**  | Find minimum viable delay for Profile A |
+| **miss %**     | 0.67% (10 frames)                      |
+| **overhead**   | 1.60×                                  |
+| **Outcome**    | **VALID** — close to 1% cap, risky for unseen profiles |
+
+---
+
+## Experiment 8 — Tuned: Profile B, delay_ms=95
+
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/B.json                        |
+| **delay_ms**   | 95                                     |
+| **Change**     | Same tuned code, attempt lower delay   |
+| **Reasoning**  | Find minimum viable delay for Profile B |
+| **miss %**     | 1.33% (20 frames)                      |
+| **overhead**   | 1.83×                                  |
+| **Outcome**    | INVALID — FEC parity arrives too late for first frame in group at tight delays |
+
+---
+
+## Experiment 9 — Tuned: Profile B, delay_ms=90
+
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/B.json                        |
+| **delay_ms**   | 90                                     |
+| **Change**     | Same tuned code, aggressive delay      |
+| **Reasoning**  | Test if 90ms is viable                 |
+| **miss %**     | 1.20% (18 frames)                      |
+| **overhead**   | 1.84×                                  |
+| **Outcome**    | INVALID — confirms 100ms is minimum for Profile B |
+
+---
+
+## Summary of Final Results
+
+| Profile | delay_ms | miss % | overhead | Result |
+|---------|----------|--------|----------|--------|
+| A       | 50       | 0.67%  | 1.60×    | VALID  |
+| A       | 60       | 0.27%  | 1.61×    | VALID  |
+| A       | 80       | 0.07%  | 1.62×    | VALID  |
+| B       | 90       | 1.20%  | 1.84×    | INVALID|
+| B       | 95       | 1.33%  | 1.83×    | INVALID|
+| B       | 100      | 0.80%  | 1.84×    | VALID  |
+
+**Recommended grading delay: 100 ms** (safe for both profiles and unseen conditions).

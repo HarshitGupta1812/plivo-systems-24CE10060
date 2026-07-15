@@ -35,7 +35,7 @@
 /* ------------------------------------------------------------------ */
 #define PAYLOAD_SZ   160
 #define HARNESS_PKT  (4 + PAYLOAD_SZ)           /* 164 bytes           */
-#define FEC_GROUP    4                           /* must match sender   */
+#define FEC_GROUP    2                           /* must match sender   */
 #define MAX_FRAMES   16384                      /* supports ≤5 min runs*/
 #define MAX_FEC_GRP  (MAX_FRAMES / FEC_GROUP + 1)
 
@@ -45,9 +45,9 @@
 #define T_NACK  0x10
 
 /* Timing parameters (seconds) */
-#define NACK_COOLDOWN  0.015   /* min gap between NACKs for same seq   */
-#define NACK_MARGIN    0.025   /* stop NACKing this close to deadline  */
-#define NACK_SCAN_INT  0.005   /* scan for gaps every 5 ms             */
+#define NACK_COOLDOWN  0.050   /* min gap between NACKs for same seq   */
+#define NACK_MARGIN    0.015   /* stop NACKing this close to deadline  */
+#define NACK_SCAN_INT  0.010   /* scan for gaps every 10 ms            */
 
 /* ------------------------------------------------------------------ */
 /* Frame storage                                                       */
@@ -68,6 +68,13 @@ static uint32_t fec_bseq[MAX_FEC_GRP];    /* base seq of group         */
 /* NACK tracking                                                       */
 /* ------------------------------------------------------------------ */
 static double nack_ts[MAX_FRAMES];         /* last NACK time per seq   */
+
+/* ------------------------------------------------------------------ */
+/* Diagnostic counters                                                 */
+/* ------------------------------------------------------------------ */
+static int stat_direct    = 0;  /* frames received directly            */
+static int stat_fec_rec   = 0;  /* frames recovered via FEC            */
+static int stat_nack_sent = 0;  /* NACKs sent                          */
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -132,6 +139,7 @@ static void try_fec(int g, int out_fd, const struct sockaddr_in *player)
     memcpy(payloads[miss_seq], rec, PAYLOAD_SZ);
     rx[miss_seq] = 1;
     deliver(out_fd, player, miss_seq, rec);
+    stat_fec_rec++;
 }
 
 /* Send a NACK for a missing seq through the relay feedback channel */
@@ -208,7 +216,7 @@ int main(void)
 
         /* Wait for data with a short timeout (2 ms) so we can
          * run the NACK scanner frequently even when traffic is sparse. */
-        poll(&pf, 1, 2);
+        poll(&pf, 1, 1);
 
         /* ---- drain all available packets ---- */
         ssize_t n;
@@ -236,10 +244,28 @@ int main(void)
 
                     /* deliver to player immediately */
                     deliver(out_fd, &player, seq, payloads[seq]);
+                    stat_direct++;
 
                     /* this frame may complete a FEC group for recovery */
                     int g = (int)(seq / FEC_GROUP);
                     try_fec(g, out_fd, &player);
+
+                    /* immediate NACK for gaps just behind this frame */
+                    {
+                        double cur = now_s();
+                        for (int back = 1; back <= 2 && seq >= (uint32_t)back; back++) {
+                            uint32_t ms = seq - back;
+                            if (ms < MAX_FRAMES && !rx[ms]) {
+                                double dl = t0 + delay_s + ms * 0.020;
+                                if (cur < dl - NACK_MARGIN &&
+                                    cur - nack_ts[ms] >= NACK_COOLDOWN) {
+                                    send_nack(fb_fd, &relay_fb, ms);
+                                    nack_ts[ms] = cur;
+                                    stat_nack_sent++;
+                                }
+                            }
+                        }
+                    }
                 }
 
             /* --- FEC parity packet --- */
@@ -286,9 +312,15 @@ int main(void)
                 if (now - nack_ts[i] < NACK_COOLDOWN) continue; /* cooldown   */
                 send_nack(fb_fd, &relay_fb, i);
                 nack_ts[i] = now;
+                stat_nack_sent++;
             }
         }
     }
+
+    /* ---- exit diagnostics ---- */
+    fprintf(stderr, "[receiver] frames=%d direct=%d fec_recovered=%d "
+                    "nacks_sent=%d\n",
+            n_frames, stat_direct, stat_fec_rec, stat_nack_sent);
 
     return 0;
 }

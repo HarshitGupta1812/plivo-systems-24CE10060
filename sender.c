@@ -39,8 +39,8 @@
 #define PAYLOAD_SZ   160
 #define HARNESS_HDR  4                          /* big-endian uint32 seq */
 #define HARNESS_PKT  (HARNESS_HDR + PAYLOAD_SZ) /* 164 bytes            */
-#define FEC_GROUP    4                          /* XOR parity every N    */
-#define RETX_SLOTS   512                        /* ring-buffer depth     */
+#define FEC_GROUP    2                          /* XOR parity every N    */
+#define RETX_SLOTS   2048                       /* ring-buffer depth     */
 
 /* Packet type tags (first byte on the wire) */
 #define T_DATA  0x01
@@ -55,6 +55,17 @@ static struct {
     uint8_t  payload[PAYLOAD_SZ];
     int      valid;                /* 0 = empty, 1 = populated */
 } retx[RETX_SLOTS];
+
+/* ------------------------------------------------------------------ */
+/* FEC parity storage for retransmission on NACK                       */
+/* ------------------------------------------------------------------ */
+#define FEC_RETX_SLOTS 1024
+static struct {
+    uint32_t base;
+    uint8_t  parity[PAYLOAD_SZ];
+    uint8_t  gsz;
+    int      valid;
+} fec_store[FEC_RETX_SLOTS];
 
 /* ------------------------------------------------------------------ */
 /* FEC accumulator                                                     */
@@ -182,6 +193,12 @@ int main(void)
                 if (++fec_cnt >= FEC_GROUP) {
                     send_fec(out_fd, &relay, fec_base,
                              (uint8_t)fec_cnt, fec_acc);
+                    /* store parity for NACK-triggered resend */
+                    int fs = (fec_base / FEC_GROUP) % FEC_RETX_SLOTS;
+                    fec_store[fs].base  = fec_base;
+                    fec_store[fs].gsz   = (uint8_t)fec_cnt;
+                    memcpy(fec_store[fs].parity, fec_acc, PAYLOAD_SZ);
+                    fec_store[fs].valid = 1;
                     fec_cnt = 0;
                     memset(fec_acc, 0, PAYLOAD_SZ);
                 }
