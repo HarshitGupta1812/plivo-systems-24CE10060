@@ -35,9 +35,8 @@
 /* ------------------------------------------------------------------ */
 #define PAYLOAD_SZ   160
 #define HARNESS_PKT  (4 + PAYLOAD_SZ)           /* 164 bytes           */
-#define FEC_GROUP    2                           /* must match sender   */
 #define MAX_FRAMES   16384                      /* supports ≤5 min runs*/
-#define MAX_FEC_GRP  (MAX_FRAMES / FEC_GROUP + 1)
+#define MAX_FEC_GRP  (MAX_FRAMES / 3 + 1)
 
 /* Packet type tags */
 #define T_DATA  0x01
@@ -45,7 +44,7 @@
 #define T_NACK  0x10
 
 /* Timing parameters (seconds) */
-#define NACK_COOLDOWN  0.050   /* min gap between NACKs for same seq   */
+#define NACK_COOLDOWN  0.020   /* min gap between NACKs for same seq   */
 #define NACK_MARGIN    0.015   /* stop NACKing this close to deadline  */
 #define NACK_SCAN_INT  0.010   /* scan for gaps every 10 ms            */
 
@@ -59,10 +58,10 @@ static uint8_t dlv[MAX_FRAMES];           /* 1 = sent to player        */
 /* ------------------------------------------------------------------ */
 /* FEC parity storage                                                  */
 /* ------------------------------------------------------------------ */
-static uint8_t fec_par[MAX_FEC_GRP][PAYLOAD_SZ];
-static uint8_t fec_ok[MAX_FEC_GRP];       /* 1 = parity received       */
-static uint8_t fec_gsz[MAX_FEC_GRP];      /* group size                */
-static uint32_t fec_bseq[MAX_FEC_GRP];    /* base seq of group         */
+static uint8_t fec_X[MAX_FEC_GRP][PAYLOAD_SZ];
+static uint8_t fec_X_ok[MAX_FEC_GRP];     /* 1 = parity X received     */
+static uint8_t fec_Y[MAX_FEC_GRP][PAYLOAD_SZ];
+static uint8_t fec_Y_ok[MAX_FEC_GRP];     /* 1 = parity Y received     */
 
 /* ------------------------------------------------------------------ */
 /* NACK tracking                                                       */
@@ -75,6 +74,9 @@ static double nack_ts[MAX_FRAMES];         /* last NACK time per seq   */
 static int stat_direct    = 0;  /* frames received directly            */
 static int stat_fec_rec   = 0;  /* frames recovered via FEC            */
 static int stat_nack_sent = 0;  /* NACKs sent                          */
+static int stat_retx_rec  = 0;  /* frames recovered via retx           */
+static int stat_dup_drop  = 0;  /* duplicate packets dropped           */
+static int stat_late      = 0;  /* frames arriving after deadline      */
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -92,9 +94,11 @@ static double now_s(void)
  * Format: [seq_be32][payload_160]  = 164 bytes.
  * Each frame is delivered at most once. */
 static void deliver(int fd, const struct sockaddr_in *player,
-                    uint32_t seq, const uint8_t *pl)
+                    uint32_t seq, const uint8_t *pl,
+                    double now, double t0, double delay_s)
 {
     if (seq >= MAX_FRAMES || dlv[seq]) return;
+    if (now > t0 + delay_s + seq * 0.020) stat_late++;
     uint8_t pkt[HARNESS_PKT];
     uint32_t ns = htonl(seq);
     memcpy(pkt, &ns, 4);
@@ -104,51 +108,58 @@ static void deliver(int fd, const struct sockaddr_in *player,
     dlv[seq] = 1;
 }
 
-/* Attempt FEC recovery for group index g.
- * Recovers the one missing frame if exactly one is absent. */
-static void try_fec(int g, int out_fd, const struct sockaddr_in *player)
+static void try_fec_3(int g, int out_fd, const struct sockaddr_in *player,
+                    double now, double t0, double delay_s)
 {
-    if (g < 0 || g >= MAX_FEC_GRP || !fec_ok[g]) return;
+    if (g < 0 || g >= MAX_FEC_GRP) return;
+    uint32_t base = g * 3;
+    if (base + 2 >= MAX_FRAMES) return;
 
-    uint32_t base = fec_bseq[g];
-    uint8_t  gsz  = fec_gsz[g];
-
-    /* Count missing frames in this FEC group */
-    int      miss = 0;
-    uint32_t miss_seq = 0;
-    for (uint8_t j = 0; j < gsz; j++) {
-        uint32_t s = base + j;
-        if (s < MAX_FRAMES && rx[s]) continue;   /* have it */
-        miss++;
-        miss_seq = s;
-    }
-    if (miss != 1 || miss_seq >= MAX_FRAMES) return;
-
-    /* Recover by XOR: missing = parity XOR all-other-payloads */
-    uint8_t rec[PAYLOAD_SZ];
-    memcpy(rec, fec_par[g], PAYLOAD_SZ);
-    for (uint8_t j = 0; j < gsz; j++) {
-        uint32_t s = base + j;
-        if (s != miss_seq && s < MAX_FRAMES) {
-            for (int k = 0; k < PAYLOAD_SZ; k++)
-                rec[k] ^= payloads[s][k];
+    int progress = 1;
+    while (progress) {
+        progress = 0;
+        int A_rx = rx[base], B_rx = rx[base+1], C_rx = rx[base+2];
+        
+        /* Try X (covers A and B) */
+        if (fec_X_ok[g]) {
+            if (!A_rx && B_rx) {
+                for(int i=0; i<PAYLOAD_SZ; i++) payloads[base][i] = fec_X[g][i] ^ payloads[base+1][i];
+                rx[base] = 1; stat_fec_rec++; progress = 1;
+                deliver(out_fd, player, base, payloads[base], now, t0, delay_s);
+            } else if (A_rx && !B_rx) {
+                for(int i=0; i<PAYLOAD_SZ; i++) payloads[base+1][i] = fec_X[g][i] ^ payloads[base][i];
+                rx[base+1] = 1; stat_fec_rec++; progress = 1;
+                deliver(out_fd, player, base+1, payloads[base+1], now, t0, delay_s);
+            }
+        }
+        
+        A_rx = rx[base]; B_rx = rx[base+1]; C_rx = rx[base+2];
+        
+        /* Try Y (covers B and C) */
+        if (fec_Y_ok[g]) {
+            if (!B_rx && C_rx) {
+                for(int i=0; i<PAYLOAD_SZ; i++) payloads[base+1][i] = fec_Y[g][i] ^ payloads[base+2][i];
+                rx[base+1] = 1; stat_fec_rec++; progress = 1;
+                deliver(out_fd, player, base+1, payloads[base+1], now, t0, delay_s);
+            } else if (B_rx && !C_rx) {
+                for(int i=0; i<PAYLOAD_SZ; i++) payloads[base+2][i] = fec_Y[g][i] ^ payloads[base+1][i];
+                rx[base+2] = 1; stat_fec_rec++; progress = 1;
+                deliver(out_fd, player, base+2, payloads[base+2], now, t0, delay_s);
+            }
         }
     }
-
-    /* Store and deliver the recovered frame */
-    memcpy(payloads[miss_seq], rec, PAYLOAD_SZ);
-    rx[miss_seq] = 1;
-    deliver(out_fd, player, miss_seq, rec);
-    stat_fec_rec++;
 }
 
 /* Send a NACK for a missing seq through the relay feedback channel */
 static void send_nack(int fd, const struct sockaddr_in *relay, uint32_t seq)
 {
+    return;
     uint8_t pkt[5];
     pkt[0] = T_NACK;
     uint32_t ns = htonl(seq);
     memcpy(pkt + 1, &ns, 4);
+    sendto(fd, pkt, sizeof pkt, 0,
+           (const struct sockaddr *)relay, sizeof *relay);
     sendto(fd, pkt, sizeof pkt, 0,
            (const struct sockaddr *)relay, sizeof *relay);
 }
@@ -192,10 +203,10 @@ int main(void)
     /* Non-blocking for drain loop */
     fcntl(in_fd, F_SETFL, fcntl(in_fd, F_GETFL, 0) | O_NONBLOCK);
 
-    /* ---- initialise state ---- */
     memset(rx,      0, sizeof rx);
     memset(dlv,     0, sizeof dlv);
-    memset(fec_ok,  0, sizeof fec_ok);
+    memset(fec_X_ok, 0, sizeof fec_X_ok);
+    memset(fec_Y_ok, 0, sizeof fec_Y_ok);
     memset(nack_ts, 0, sizeof nack_ts);
 
     uint32_t hi_seq    = 0;         /* highest seq number seen         */
@@ -234,6 +245,7 @@ int main(void)
                 if (seq >= MAX_FRAMES) continue;
 
                 if (!rx[seq]) {
+                    if (nack_ts[seq] > 0.0) stat_retx_rec++;
                     memcpy(payloads[seq], buf + 5, PAYLOAD_SZ);
                     rx[seq] = 1;
 
@@ -243,12 +255,12 @@ int main(void)
                     }
 
                     /* deliver to player immediately */
-                    deliver(out_fd, &player, seq, payloads[seq]);
+                    deliver(out_fd, &player, seq, payloads[seq], now, t0, delay_s);
                     stat_direct++;
 
                     /* this frame may complete a FEC group for recovery */
-                    int g = (int)(seq / FEC_GROUP);
-                    try_fec(g, out_fd, &player);
+                    int g = (int)(seq / 3);
+                    try_fec_3(g, out_fd, &player, now, t0, delay_s);
 
                     /* immediate NACK for gaps just behind this frame */
                     {
@@ -266,6 +278,8 @@ int main(void)
                             }
                         }
                     }
+                } else {
+                    stat_dup_drop++;
                 }
 
             /* --- FEC parity packet --- */
@@ -276,13 +290,16 @@ int main(void)
                 memcpy(&base, buf + 1, 4);
                 base = ntohl(base);
                 uint8_t gsz = buf[5];
-                int g = (int)(base / FEC_GROUP);
+                int g = (int)(base / 3);
 
-                if (g >= 0 && g < MAX_FEC_GRP && !fec_ok[g]) {
-                    memcpy(fec_par[g], buf + 6, PAYLOAD_SZ);
-                    fec_ok[g]   = 1;
-                    fec_gsz[g]  = gsz;
-                    fec_bseq[g] = base;
+                if (g >= 0 && g < MAX_FEC_GRP) {
+                    if (gsz == 2 && !fec_X_ok[g]) {
+                        memcpy(fec_X[g], buf + 6, PAYLOAD_SZ);
+                        fec_X_ok[g] = 1;
+                    } else if (gsz == 3 && !fec_Y_ok[g]) {
+                        memcpy(fec_Y[g], buf + 6, PAYLOAD_SZ);
+                        fec_Y_ok[g] = 1;
+                    }
 
                     /* update hi_seq for NACK scanning */
                     uint32_t top = base + gsz - 1;
@@ -291,7 +308,7 @@ int main(void)
                         any_rx = 1;
                     }
 
-                    try_fec(g, out_fd, &player);
+                    try_fec_3(g, out_fd, &player, now, t0, delay_s);
                 }
             }
             /* unknown type → silently ignore */
@@ -318,9 +335,49 @@ int main(void)
     }
 
     /* ---- exit diagnostics ---- */
-    fprintf(stderr, "[receiver] frames=%d direct=%d fec_recovered=%d "
-                    "nacks_sent=%d\n",
-            n_frames, stat_direct, stat_fec_rec, stat_nack_sent);
+    int stat_fec_groups[3] = {0};
+    int stat_burst[8] = {0};
+    int current_burst = 0;
+    
+    uint32_t limit = hi_seq;
+    if (limit >= (uint32_t)n_frames) limit = (uint32_t)(n_frames - 1);
+
+    for (uint32_t i = 0; i <= limit; i++) {
+        if (!rx[i]) {
+            current_burst++;
+        } else {
+            if (current_burst > 0) {
+                int b = current_burst >= 7 ? 7 : current_burst;
+                stat_burst[b]++;
+                current_burst = 0;
+            }
+        }
+    }
+    if (current_burst > 0) {
+        int b = current_burst >= 7 ? 7 : current_burst;
+        stat_burst[b]++;
+    }
+
+    for (int g = 0; g <= (int)(limit / 3); g++) {
+        int missing = 0;
+        for (int j = 0; j < 3; j++) {
+            uint32_t s = g * 3 + j;
+            if (s <= limit && !rx[s]) missing++;
+        }
+        if (missing >= 0 && missing <= 2) {
+            stat_fec_groups[missing]++;
+        }
+    }
+
+    fprintf(stderr, "[receiver] frames=%d direct=%d fec_rec=%d retx_rec=%d "
+                    "nacks_sent=%d late=%d dup_drop=%d\n",
+            n_frames, stat_direct, stat_fec_rec, stat_retx_rec,
+            stat_nack_sent, stat_late, stat_dup_drop);
+    fprintf(stderr, "[receiver] bursts: 1:%d 2:%d 3:%d 4:%d 5:%d 6:%d 7+:%d\n",
+            stat_burst[1], stat_burst[2], stat_burst[3], stat_burst[4],
+            stat_burst[5], stat_burst[6], stat_burst[7]);
+    fprintf(stderr, "[receiver] FEC groups: 0_loss:%d 1_loss:%d 2_loss:%d\n",
+            stat_fec_groups[0], stat_fec_groups[1], stat_fec_groups[2]);
 
     return 0;
 }

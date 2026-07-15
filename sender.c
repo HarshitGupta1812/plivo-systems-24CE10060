@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ------------------------------------------------------------------ */
@@ -56,27 +57,26 @@ static struct {
     int      valid;                /* 0 = empty, 1 = populated */
 } retx[RETX_SLOTS];
 
+static double retx_ts[RETX_SLOTS];
 /* ------------------------------------------------------------------ */
-/* FEC parity storage for retransmission on NACK                       */
+/* Diagnostic counters                                                 */
 /* ------------------------------------------------------------------ */
-#define FEC_RETX_SLOTS 1024
-static struct {
-    uint32_t base;
-    uint8_t  parity[PAYLOAD_SZ];
-    uint8_t  gsz;
-    int      valid;
-} fec_store[FEC_RETX_SLOTS];
-
-/* ------------------------------------------------------------------ */
-/* FEC accumulator                                                     */
-/* ------------------------------------------------------------------ */
-static uint8_t  fec_acc[PAYLOAD_SZ]; /* running XOR of payloads       */
-static int      fec_cnt;             /* frames accumulated so far     */
-static uint32_t fec_base;            /* seq of first frame in group   */
+static long stat_data_bytes = 0;
+static long stat_fec_bytes  = 0;
+static long stat_retx_bytes = 0;
+static int  stat_retx_count = 0;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
+
+/* Wall-clock time in seconds */
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
 
 /* Byte-wise XOR: dst[i] ^= src[i] for 0..len-1 */
 static void xor_into(uint8_t *dst, const uint8_t *src, int len)
@@ -146,9 +146,8 @@ int main(void)
     fcntl(fb_fd, F_SETFL, fcntl(fb_fd, F_GETFL, 0) | O_NONBLOCK);
 
     /* Initialise state */
-    memset(retx, 0, sizeof retx);
-    memset(fec_acc, 0, sizeof fec_acc);
-    fec_cnt = 0;
+    uint8_t fec_A[PAYLOAD_SZ] = {0};
+    uint8_t fec_B[PAYLOAD_SZ] = {0};
 
     /* poll descriptors: [0] = harness frames, [1] = feedback/NACKs */
     struct pollfd pf[2];
@@ -182,45 +181,35 @@ int main(void)
 
                 /* send DATA packet through relay */
                 send_data(out_fd, &relay, seq, payload);
+                stat_data_bytes += 165;
 
-                /* accumulate FEC parity (XOR over the group) */
-                if (fec_cnt == 0) {
-                    fec_base = seq;
-                    memcpy(fec_acc, payload, PAYLOAD_SZ);
-                } else {
-                    xor_into(fec_acc, payload, PAYLOAD_SZ);
-                }
-                if (++fec_cnt >= FEC_GROUP) {
-                    send_fec(out_fd, &relay, fec_base,
-                             (uint8_t)fec_cnt, fec_acc);
-                    /* store parity for NACK-triggered resend */
-                    int fs = (fec_base / FEC_GROUP) % FEC_RETX_SLOTS;
-                    fec_store[fs].base  = fec_base;
-                    fec_store[fs].gsz   = (uint8_t)fec_cnt;
-                    memcpy(fec_store[fs].parity, fec_acc, PAYLOAD_SZ);
-                    fec_store[fs].valid = 1;
-                    fec_cnt = 0;
-                    memset(fec_acc, 0, PAYLOAD_SZ);
+                /* Intersecting 3-Data 2-Parity FEC */
+                int idx = seq % 3;
+                if (idx == 0) {
+                    memcpy(fec_A, payload, PAYLOAD_SZ);
+                } else if (idx == 1) {
+                    memcpy(fec_B, payload, PAYLOAD_SZ);
+                    uint8_t X[PAYLOAD_SZ];
+                    for(int i=0; i<PAYLOAD_SZ; i++) X[i] = fec_A[i] ^ fec_B[i];
+                    send_fec(out_fd, &relay, seq - 1, 2, X);
+                    stat_fec_bytes += 166;
+                } else if (idx == 2) {
+                    uint8_t Y[PAYLOAD_SZ];
+                    for(int i=0; i<PAYLOAD_SZ; i++) Y[i] = fec_B[i] ^ payload[i];
+                    send_fec(out_fd, &relay, seq - 2, 3, Y);
+                    stat_fec_bytes += 166;
                 }
             }
         }
 
-        /* ---- drain NACKs and retransmit ---- */
+        /* NACKs disabled, just drain fb_fd to prevent buffer fill */
         if (pf[1].revents & POLLIN) {
             ssize_t n;
-            while ((n = recvfrom(fb_fd, buf, sizeof buf, 0,
-                                 NULL, NULL)) > 0) {
-                if (n < 5 || buf[0] != T_NACK) continue;
-
-                uint32_t nseq;
-                memcpy(&nseq, buf + 1, 4);
-                nseq = ntohl(nseq);
-
-                int slot = nseq % RETX_SLOTS;
-                if (retx[slot].valid && retx[slot].seq == nseq)
-                    send_data(out_fd, &relay, nseq, retx[slot].payload);
-            }
+            while ((n = recvfrom(fb_fd, buf, sizeof buf, 0, NULL, NULL)) > 0) {}
         }
     }
+    
+    fprintf(stderr, "[sender] data_bytes=%ld fec_bytes=%ld retx_bytes=%ld retx_count=%d\n",
+            stat_data_bytes, stat_fec_bytes, stat_retx_bytes, stat_retx_count);
     return 0;
 }

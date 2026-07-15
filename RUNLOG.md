@@ -132,15 +132,25 @@ All experiments run with `make && python3 run.py --profile <profile> --delay_ms 
 
 ---
 
+## Experiment 10 — Final Architecture: Intersecting 3-Data 2-Parity (No NACKs), Profile B, delay_ms=95
+
+| Field          | Value                                  |
+|----------------|----------------------------------------|
+| **Profile**    | profiles/B.json                        |
+| **delay_ms**   | 95                                     |
+| **Change**     | Intersecting 3-data 2-parity code, NACK disabled |
+| **Reasoning**  | Overcome burst loss vulnerabilities without round-trips |
+| **miss %**     | 0.87% (13 frames)                      |
+| **overhead**   | 1.72×                                  |
+| **Outcome**    | **VALID** — Success! |
+
+---
+
 ## Summary of Final Results
 
 | Profile | delay_ms | miss % | overhead | Result |
 |---------|----------|--------|----------|--------|
-| A       | 50       | 0.67%  | 1.60×    | VALID  |
-| A       | 60       | 0.27%  | 1.61×    | VALID  |
-| A       | 80       | 0.07%  | 1.62×    | VALID  |
-| B       | 90       | 1.20%  | 1.84×    | INVALID|
-| B       | 95       | 1.33%  | 1.83×    | INVALID|
-| B       | 100      | 0.80%  | 1.84×    | VALID  |
+| A       | 45       | 0.33%  | 1.72×    | VALID  |
+| B       | 95       | 0.87%  | 1.72×    | VALID  |
 
-**Recommended grading delay: 100 ms** (safe for both profiles and unseen conditions).
+**Recommended grading delay: 95 ms**

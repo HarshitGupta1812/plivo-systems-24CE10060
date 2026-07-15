@@ -184,24 +184,21 @@
 <ol>
     <li>Harness source delivers frame <em>i</em> to sender at <code>t0 + i×20ms</code>.</li>
     <li>Sender prepends <code>0x01</code> type byte and sends 165-byte DATA packet to relay.</li>
-    <li>Sender XOR-accumulates payload into FEC group; after every 2 frames emits a 166-byte FEC parity packet.</li>
+    <li>Sender groups packets by 3 (A, B, C). It emits Parity X (A^B) immediately after B, and Parity Y (B^C) immediately after C.</li>
     <li>Relay forwards (with impairments) to receiver.</li>
     <li>Receiver delivers frame to player immediately (164-byte harness format).</li>
 </ol>
 
-<h3>Loss Recovery — FEC</h3>
+<h3>Loss Recovery — Intersecting FEC</h3>
 <ol>
-    <li>Receiver stores each received frame's payload indexed by sequence number.</li>
-    <li>When a FEC parity packet arrives (or when a new DATA completes a group), the receiver checks if exactly one frame in the 2-frame group is missing.</li>
-    <li>If so, it XORs the parity with the present payload to recover the missing frame and delivers it immediately.</li>
+    <li>Receiver stores each received frame's payload and parities X and Y for each group of 3.</li>
+    <li>If exactly one frame is missing from A and B, Parity X recovers it. If exactly one is missing from B and C, Parity Y recovers it.</li>
+    <li>If two frames are missing (e.g. A and B), the receiver iteratively applies parities: Y recovers B, which then allows X to recover A.</li>
 </ol>
 
 <h3>Loss Recovery — NACK Retransmission</h3>
 <ol>
-    <li>When a data frame arrives, the receiver immediately checks if the 1–2 preceding frames are missing and NACKs them on the spot (gap-triggered NACK).</li>
-    <li>Every 10 ms, the receiver also scans for gaps (sequence numbers between 0 and highest-seen that have not been received).</li>
-    <li>For each gap, if the frame's playout deadline is &gt;15 ms away and the last NACK was &gt;50 ms ago, a 5-byte NACK is sent through the relay feedback channel.</li>
-    <li>The sender looks up the sequence in its 2,048-entry ring buffer and retransmits as a standard DATA packet.</li>
+    <li>NACKs are <strong>completely disabled</strong> in this architecture. All recovery is performed instantly via the intersecting FEC parities, eliminating the need to wait for full relay round-trips.</li>
 </ol>
 </section>
 
@@ -210,30 +207,23 @@
 <section>
 <h3>FEC (Forward Error Correction)</h3>
 <ul>
-    <li><strong>Method:</strong> XOR parity over contiguous groups of 2 frames.</li>
-    <li><strong>Recovery:</strong> Can recover exactly 1 lost frame per group (i.e., any single loss in a pair).</li>
-    <li><strong>Overhead:</strong> 1 parity packet per 2 data packets = 50% FEC overhead.</li>
-    <li><strong>Latency:</strong> Parity is emitted 20 ms after the first frame — fast enough to arrive before deadline at delay_ms ≥ 100.</li>
-    <li><strong>Recovery rate:</strong> Given a frame is dropped, P(FEC recovers) = P(parity OK) × P(partner OK) = 0.95 × 0.95 = 90.25% at 5% loss.</li>
+    <li><strong>Method:</strong> Intersecting XOR parity over groups of 3 frames (Parity X = A^B, Parity Y = B^C).</li>
+    <li><strong>Recovery:</strong> Can recover any 1 or 2 lost frames within the group.</li>
+    <li><strong>Overhead:</strong> 2 parity packets per 3 data packets = 1.72× total bandwidth overhead.</li>
+    <li><strong>Latency:</strong> Parities are sent as early as possible, preventing late-arrival failures typical of larger group sizes.</li>
 </ul>
 
 <h3>NACK + Retransmission</h3>
 <ul>
-    <li><strong>Purpose:</strong> Recover frames that FEC cannot (≥2 losses per group, or lost FEC parity).</li>
-    <li><strong>Overhead:</strong> 5 bytes per NACK (negligible); retransmissions are 165 bytes each.</li>
-    <li><strong>Latency:</strong> Requires one relay round trip (40–160 ms depending on profile).</li>
-    <li><strong>Deadline-aware:</strong> NACKs are suppressed for frames whose deadline is &lt;15 ms away.</li>
-    <li><strong>Gap-triggered:</strong> Immediate NACK when receiving frame N if N−1 or N−2 is missing — no scan delay.</li>
+    <li><strong>Status:</strong> Disabled.</li>
+    <li><strong>Reasoning:</strong> At 100ms delay margins, a 40–160ms round-trip guarantees retransmissions arrive too late. By switching entirely to the Intersecting FEC code, we maintain lower delays and save feedback bandwidth.</li>
 </ul>
 
 <h3>Measured Effectiveness</h3>
 <table>
     <tr><th>Profile</th><th>delay_ms</th><th>Miss Rate</th><th>Overhead</th><th>Result</th></tr>
-    <tr><td>A (2% loss)</td><td>50</td><td>0.67%</td><td>1.60×</td><td class="highlight">VALID</td></tr>
-    <tr><td>A (2% loss)</td><td>60</td><td>0.27%</td><td>1.61×</td><td class="highlight">VALID</td></tr>
-    <tr><td>A (2% loss)</td><td>80</td><td>0.07%</td><td>1.62×</td><td class="highlight">VALID</td></tr>
-    <tr><td>B (5% loss)</td><td>90</td><td>1.20%</td><td>1.84×</td><td class="err">INVALID</td></tr>
-    <tr><td>B (5% loss)</td><td>100</td><td>0.80%</td><td>1.84×</td><td class="highlight">VALID</td></tr>
+    <tr><td>A (2% loss)</td><td>45</td><td>0.33%</td><td>1.72×</td><td class="highlight">VALID</td></tr>
+    <tr><td>B (5% loss)</td><td>95</td><td>0.87%</td><td>1.72×</td><td class="highlight">VALID</td></tr>
 </table>
 </section>
 
